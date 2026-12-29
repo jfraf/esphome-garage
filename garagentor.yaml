@@ -29,6 +29,9 @@ substitutions:
   # Stopppuls rollt das Tor noch ein Stück. Hält das Tor zu früh vor dem Ziel,
   # verkleinern; hält es dahinter, vergrößern.
   ziel_vorlauf: "0.04"
+  # Abweichung vom Ziel, die nach dem Stopp einmal per Gegensteuerung
+  # ausgebügelt wird. Darunter bleibt das Tor, wo es stehen.
+  korrektur_schwelle: "0.04"
 
 esphome:
   name: garagentor
@@ -80,6 +83,10 @@ globals:
   - id: soll_offen
     type: bool
     initial_value: "true"
+  # Arbeitsvariable für das fahre-Skript: Richtung der eventuellen Gegensteuerung
+  - id: korrektur_offen
+    type: bool
+    initial_value: "true"
 
 sensor:
   - platform: tfluna
@@ -129,20 +136,27 @@ sensor:
               pos = roundf(pos * 100.0f) / 100.0f;
               if (pos <= 0.0f || pos >= 1.0f) richtung = 0;   // Endlage erreicht
 
-              // --- an Home Assistant melden, nur bei Änderung -------------
+              // --- Interner Wert immer aktuell, Melde-Schwelle nur für HA ----
+              // Die Fahrlogik liest position/current_operation und darf dafür
+              // nicht bis zu 2 % alt sein, sonst löst der Stopp zu spät aus.
               auto op = COVER_OPERATION_IDLE;
               if (richtung > 0) op = COVER_OPERATION_OPENING;
               if (richtung < 0) op = COVER_OPERATION_CLOSING;
 
+              static float gemeldet_pos = -1.0f;
+              static auto gemeldet_op = COVER_OPERATION_IDLE;
               static bool erste_meldung = true;
               const bool endlage = (pos <= 0.0f || pos >= 1.0f);
-              if (erste_meldung
-                  || op != id(tor).current_operation
-                  || fabsf(pos - id(tor).position) >= 0.02f
-                  || (endlage && pos != id(tor).position)) {
+              const bool senden = erste_meldung
+                  || op != gemeldet_op
+                  || fabsf(pos - gemeldet_pos) >= 0.02f
+                  || (endlage && pos != gemeldet_pos);
+              id(tor).position = pos;
+              id(tor).current_operation = op;
+              if (senden) {
                 erste_meldung = false;
-                id(tor).position = pos;
-                id(tor).current_operation = op;
+                gemeldet_pos = pos;
+                gemeldet_op = op;
                 id(tor).publish_state();
               }
 
@@ -210,6 +224,10 @@ script:
   # nahe einer Endlage (unter 5 % oder über 95 %) wird bis zur physischen
   # Endlage gefahren, denn dort unterscheidet der Sensor wegen toleranz_cm
   # nicht mehr genau.
+  # Der Nachlauf nach dem Stopppuls schwankt stark (beim Öffnen rollt das
+  # Tor deutlich weiter als beim Schließen): Deshalb wird einmal kurz
+  # gegengesteuert, wenn das Tor danach mehr als korrektur_schwelle vom Ziel
+  # entfernt steht. Mehr Korrekturen gibt es bewusst nicht.
   - id: fahre
     mode: restart
     parameters:
@@ -219,6 +237,7 @@ script:
       # unterwegs ändern, die Soll-Richtung soll aber fest stehen.
       - lambda: |-
           id(soll_offen) = ziel > id(tor).position;
+          ESP_LOGI("fahre", "Gestartet: Ziel %.2f, Ist %.2f", ziel, id(tor).position);
       - if:
           # nichts tun, wenn das Tor schon am Ziel ist oder schon richtig fährt
           condition:
@@ -290,6 +309,71 @@ script:
                   lambda: "return id(tor).current_operation != COVER_OPERATION_IDLE;"
                 then:
                   - script.execute: impuls
+                  - lambda: |-
+                      ESP_LOGI("fahre", "Stoppimpuls bei %.2f (Ziel %.2f)", id(tor).position, ziel);
+            # Einmal gegengeuern, wenn das Tor nach dem Abklingen deutlich
+            # danebensteht (schwankender Nachlauf, siehe Kopfkommentar).
+            - delay: 3s
+            - wait_until:
+                condition:
+                  lambda: "return id(tor).current_operation == COVER_OPERATION_IDLE;"
+                timeout: 10s
+            - if:
+                condition:
+                  lambda: |-
+                    const float abweichung = fabsf(id(tor).position - ziel);
+                    ESP_LOGI("fahre", "Nach dem Stopp: %.2f (Abweichung %.2f)", id(tor).position, abweichung);
+                    return abweichung > ${korrektur_schwelle};
+                then:
+                  # Genau eine Gegensteuerung in Zielrichtung, dann gut.
+                  - lambda: |-
+                      id(korrektur_offen) = ziel > id(tor).position;
+                      ESP_LOGI("fahre", "Korrektur %s", id(korrektur_offen) ? "auf" : "zu");
+                  - script.execute: impuls
+                  - script.wait: impuls
+                  - wait_until:
+                      condition:
+                        lambda: "return id(tor).current_operation != COVER_OPERATION_IDLE;"
+                      timeout: 5s
+                  # Falsch herumangefahren: stoppen und umkehren
+                  - if:
+                      condition:
+                        lambda: |-
+                          const auto falsch = id(korrektur_offen) ? COVER_OPERATION_CLOSING : COVER_OPERATION_OPENING;
+                          return id(tor).current_operation == falsch;
+                      then:
+                        - script.execute: impuls
+                        - script.wait: impuls
+                        - wait_until:
+                            condition:
+                              lambda: "return id(tor).current_operation == COVER_OPERATION_IDLE;"
+                            timeout: 5s
+                        - delay: 500ms
+                        - script.execute: impuls
+                        - script.wait: impuls
+                        - wait_until:
+                            condition:
+                              lambda: "return id(tor).current_operation != COVER_OPERATION_IDLE;"
+                            timeout: 5s
+                  # Stoppen, sobald die Gegensteuerung das Ziel knapp
+                  # erreicht hat; den Rest überholt der Nachlauf
+                  - wait_until:
+                      condition:
+                        lambda: |-
+                          if (id(tor).current_operation == COVER_OPERATION_IDLE) return true;
+                          const auto richtig = id(korrektur_offen) ? COVER_OPERATION_OPENING : COVER_OPERATION_CLOSING;
+                          if (id(tor).current_operation != richtig) return true;
+                          return id(korrektur_offen)
+                              ? id(tor).position >= ziel - 0.02f
+                              : id(tor).position <= ziel + 0.02f;
+                      timeout: 20s
+                  - if:
+                      condition:
+                        lambda: "return id(tor).current_operation != COVER_OPERATION_IDLE;"
+                      then:
+                        - script.execute: impuls
+                  - lambda: |-
+                      ESP_LOGI("fahre", "Korrektur beendet bei %.2f", id(tor).position);
 
 cover:
   - platform: template
